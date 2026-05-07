@@ -1,0 +1,101 @@
+services:
+  zookeeper:
+    image: bitnamilegacy/zookeeper:3.9.3-debian-12-r22
+    environment:
+      - ALLOW_ANONYMOUS_LOGIN=yes
+    ports:
+      - "2181:2181"
+
+  kafka:
+    image: bitnamilegacy/kafka:3.3.2-debian-11-r0
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    environment:
+      - KAFKA_BROKER_ID=1
+      - KAFKA_CFG_ZOOKEEPER_CONNECT=zookeeper:2181
+      - KAFKA_CFG_LISTENERS=PLAINTEXT://:9092
+      - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092
+      - ALLOW_PLAINTEXT_LISTENER=yes
+
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.6.1
+    depends_on:
+      - kafka
+    ports:
+      - "8081:8081"
+    environment:
+      - SCHEMA_REGISTRY_HOST_NAME=schema-registry
+      - SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS=PLAINTEXT://kafka:9092
+      - SCHEMA_REGISTRY_LISTENERS=http://0.0.0.0:8081
+
+  topic-init:
+    image: bitnamilegacy/kafka:3.3.2-debian-11-r0
+    depends_on:
+      - kafka
+    restart: "no"
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        until /opt/bitnami/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list >/dev/null 2>&1; do
+          sleep 2
+        done
+        /opt/bitnami/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic warehouse-events --partitions 3 --replication-factor 1
+        /opt/bitnami/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic warehouse-events-dlq --partitions 3 --replication-factor 1
+
+  cassandra:
+    image: cassandra:5.0
+    ports:
+      - "9042:9042"
+    environment:
+      - CASSANDRA_CLUSTER_NAME=warehouse-cluster
+
+  flyway:
+    build:
+      context: ./flyway
+    depends_on:
+      - cassandra
+    volumes:
+      - ./migrations:/flyway/sql
+    command:
+      - -url=jdbc:cassandra://cassandra:9042?localdatacenter=datacenter1
+      - -driver=com.ing.data.cassandra.jdbc.CassandraDriver
+      - -locations=filesystem:/flyway/sql
+      - -sqlMigrationSuffixes=.cql
+      - -schemas=warehouse
+      - -defaultSchema=warehouse
+      - -createSchemas=true
+      - -connectRetries=60
+      - migrate
+
+  consumer:
+    build:
+      context: ./consumer
+    depends_on:
+      kafka:
+        condition: service_started
+      cassandra:
+        condition: service_started
+      schema-registry:
+        condition: service_started
+      flyway:
+        condition: service_completed_successfully
+      topic-init:
+        condition: service_completed_successfully
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - KAFKA_TOPIC=warehouse-events
+      - KAFKA_GROUP_ID=warehouse-state-consumer
+      - CASSANDRA_HOSTS=cassandra
+      - SCHEMA_REGISTRY_URL=http://schema-registry:8081
+
+  avro-client:
+    image: confluentinc/cp-kafka:latest
+    depends_on:
+      - kafka
+      - schema-registry
+    entrypoint: [ "tail", "-f", "/dev/null" ]
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - SCHEMA_REGISTRY_URL=http://schema-registry:8081

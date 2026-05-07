@@ -1,0 +1,4 @@
+cassandra-driver==3.29.2
+confluent-kafka==2.6.1
+fastavro==1.9.5
+requests==2.31.0
